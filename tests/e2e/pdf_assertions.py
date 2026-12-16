@@ -1,10 +1,11 @@
 import re
+from io import BytesIO
 import tempfile
-import zlib
 from typing import Dict, List, Optional, Tuple
 
 import pytest
 from pypdf import PdfReader
+from pypdf.generic import ArrayObject, ContentStream
 
 from pdfdancer import Bezier, Color, Line, Orientation, PathSegment, PDFDancer, Point
 
@@ -140,154 +141,6 @@ class PDFAssertions(object):
         return ((center_x - x) ** 2 + (center_y - y) ** 2) ** 0.5
 
     @staticmethod
-    def _is_word_char(char: Optional[str]) -> bool:
-        return bool(char and re.match(r"[A-Za-z0-9_]", char))
-
-    @classmethod
-    def _is_token_boundary(cls, text: str, index: int, token_length: int) -> bool:
-        before = text[index - 1] if index > 0 else None
-        after = text[index + token_length] if index + token_length < len(text) else None
-        return not cls._is_word_char(before) and not cls._is_word_char(after)
-
-    @classmethod
-    def _index_of_token(cls, text: str, token: str, from_index: int = 0) -> int:
-        index = text.find(token, from_index)
-        while index != -1:
-            if cls._is_token_boundary(text, index, len(token)):
-                return index
-            index = text.find(token, index + 1)
-        return -1
-
-    @staticmethod
-    def _skip_line_break(text: str, index: int) -> int:
-        if text.startswith("\r\n", index):
-            return index + 2
-        if index < len(text) and text[index] in ("\r", "\n"):
-            return index + 1
-        return index
-
-    @staticmethod
-    def _trim_trailing_line_breaks(text: str, start: int, end: int) -> int:
-        cursor = end
-        while cursor > start and text[cursor - 1] in ("\n", "\r"):
-            cursor -= 1
-        return cursor
-
-    @staticmethod
-    def _parse_integer_token(value: str) -> Optional[int]:
-        match = re.match(r"^\s*([+-]?\d+)", value)
-        if not match:
-            return None
-        parsed = int(match.group(1))
-        return parsed if parsed >= 0 else None
-
-    @classmethod
-    def _resolve_length_from_raw_pdf(
-        cls, raw_pdf: str, object_id: int
-    ) -> Optional[int]:
-        pattern = re.compile(
-            rf"(^|[\r\n]){object_id}\s+\d+\s+obj\b([\s\S]*?)endobj", re.MULTILINE
-        )
-        match = pattern.search(raw_pdf)
-        if not match:
-            return None
-        return cls._parse_integer_token(match.group(2))
-
-    @classmethod
-    def _extract_stream_length(
-        cls,
-        dictionary: str,
-        parsed_objects: Dict[int, Dict[str, object]],
-        raw_pdf: str,
-    ) -> Optional[int]:
-        length_ref_match = re.search(r"/Length\s+(\d+)\s+\d+\s+R\b", dictionary)
-        if length_ref_match:
-            length_object_id = int(length_ref_match.group(1))
-            parsed = parsed_objects.get(length_object_id)
-            if parsed:
-                parsed_length = cls._parse_integer_token(str(parsed["dictionary"]))
-                if parsed_length is not None:
-                    return parsed_length
-            return cls._resolve_length_from_raw_pdf(raw_pdf, length_object_id)
-
-        direct_length_match = re.search(
-            r"/Length\s+(\d+)\b(?!\s+\d+\s+R\b)", dictionary
-        )
-        if not direct_length_match:
-            return None
-
-        direct_length = int(direct_length_match.group(1))
-        return direct_length if direct_length >= 0 else None
-
-    @classmethod
-    def _parse_pdf_objects(cls, pdf_bytes: bytes) -> Dict[int, Dict[str, object]]:
-        raw_pdf = pdf_bytes.decode("latin1")
-        objects: Dict[int, Dict[str, object]] = {}
-        object_regex = re.compile(r"(^|[\r\n])(\d+)\s+(\d+)\s+obj\b", re.MULTILINE)
-
-        for match in object_regex.finditer(raw_pdf):
-            object_id = int(match.group(2))
-            body_start = match.end()
-            first_endobj_index = cls._index_of_token(raw_pdf, "endobj", body_start)
-            if first_endobj_index == -1:
-                break
-
-            stream_index = cls._index_of_token(raw_pdf, "stream", body_start)
-            if stream_index == -1 or stream_index > first_endobj_index:
-                objects[object_id] = {
-                    "object_id": object_id,
-                    "dictionary": raw_pdf[body_start:first_endobj_index].strip(),
-                }
-                continue
-
-            dictionary = raw_pdf[body_start:stream_index].strip()
-            parsed: Dict[str, object] = {
-                "object_id": object_id,
-                "dictionary": dictionary,
-            }
-            stream_start = cls._skip_line_break(raw_pdf, stream_index + len("stream"))
-            stream_length = cls._extract_stream_length(dictionary, objects, raw_pdf)
-
-            endobj_index = first_endobj_index
-            if stream_length is not None:
-                stream_end = min(len(pdf_bytes), stream_start + stream_length)
-                parsed["stream"] = pdf_bytes[stream_start:stream_end]
-
-                endstream_search_start = cls._skip_line_break(raw_pdf, stream_end)
-                endstream_index = cls._index_of_token(
-                    raw_pdf, "endstream", endstream_search_start
-                )
-                if endstream_index != -1:
-                    resolved_endobj_index = cls._index_of_token(
-                        raw_pdf, "endobj", endstream_index + len("endstream")
-                    )
-                    if resolved_endobj_index != -1:
-                        endobj_index = resolved_endobj_index
-            else:
-                endstream_index = cls._index_of_token(
-                    raw_pdf, "endstream", stream_start
-                )
-                if endstream_index != -1:
-                    stream_end = cls._trim_trailing_line_breaks(
-                        raw_pdf, stream_start, endstream_index
-                    )
-                    parsed["stream"] = pdf_bytes[stream_start:stream_end]
-                    resolved_endobj_index = cls._index_of_token(
-                        raw_pdf, "endobj", endstream_index + len("endstream")
-                    )
-                    if resolved_endobj_index != -1:
-                        endobj_index = resolved_endobj_index
-
-            objects[object_id] = parsed
-            object_regex.search(raw_pdf, endobj_index + len("endobj"))
-
-        return objects
-
-    @staticmethod
-    def _extract_referenced_object_ids(value: str) -> List[int]:
-        return [int(match.group(1)) for match in re.finditer(r"(\d+)\s+\d+\s+R", value)]
-
-    @staticmethod
     def _parse_number_operands(
         operands: List[str], count: int
     ) -> Optional[List[float]]:
@@ -300,78 +153,6 @@ class PDFAssertions(object):
             except ValueError:
                 return None
         return values
-
-    @staticmethod
-    def _tokenize_content_stream(content: str) -> List[str]:
-        tokens = []
-        index = 0
-        while index < len(content):
-            char = content[index]
-
-            if char.isspace():
-                index += 1
-                continue
-
-            if char == "%":
-                while index < len(content) and content[index] not in ("\n", "\r"):
-                    index += 1
-                continue
-
-            if char == "(":
-                start = index
-                index += 1
-                depth = 1
-                while index < len(content) and depth > 0:
-                    if content[index] == "\\":
-                        index += 1
-                        if index < len(content):
-                            index += 1
-                        continue
-                    if content[index] == "(":
-                        depth += 1
-                    elif content[index] == ")":
-                        depth -= 1
-                    index += 1
-                tokens.append(content[start:index])
-                continue
-
-            if char == "<":
-                if index + 1 < len(content) and content[index + 1] == "<":
-                    tokens.append("<<")
-                    index += 2
-                    continue
-
-                end = index + 1
-                while end < len(content) and content[end] != ">":
-                    end += 1
-                end = min(end + 1, len(content))
-                tokens.append(content[index:end])
-                index = end
-                continue
-
-            if char == ">":
-                if index + 1 < len(content) and content[index + 1] == ">":
-                    tokens.append(">>")
-                    index += 2
-                    continue
-                tokens.append(char)
-                index += 1
-                continue
-
-            if char in "[]{}":
-                tokens.append(char)
-                index += 1
-                continue
-
-            end = index
-            while end < len(content) and (
-                not content[end].isspace() and content[end] not in "[]<>(){}"
-            ):
-                end += 1
-            tokens.append(content[index:end])
-            index = end
-
-        return tokens
 
     @staticmethod
     def _decode_pdf_literal_string(token: str) -> Optional[str]:
@@ -480,127 +261,19 @@ class PDFAssertions(object):
 
         return ""
 
-    @staticmethod
-    def _decode_stream_content(dictionary: str, stream: bytes) -> str:
-        if re.search(r"/Filter[\s\S]*/FlateDecode", dictionary):
-            try:
-                return zlib.decompress(stream).decode("latin1")
-            except zlib.error:
-                try:
-                    return zlib.decompress(stream, -zlib.MAX_WBITS).decode("latin1")
-                except zlib.error:
-                    return ""
-        return stream.decode("latin1")
-
-    @classmethod
-    def _extract_page_object_ids_in_order(
-        cls, objects: Dict[int, Dict[str, object]]
-    ) -> List[int]:
-        catalog = next(
-            (
-                obj
-                for obj in objects.values()
-                if re.search(r"/Type\s*/Catalog\b", str(obj["dictionary"]))
-            ),
-            None,
-        )
-        root_pages_match = (
-            re.search(r"/Pages\s+(\d+)\s+\d+\s+R", str(catalog["dictionary"]))
-            if catalog
-            else None
-        )
-        root_pages_object_id = (
-            int(root_pages_match.group(1)) if root_pages_match else None
-        )
-        if root_pages_object_id is None:
-            root_pages = next(
-                (
-                    obj
-                    for obj in objects.values()
-                    if re.search(r"/Type\s*/Pages\b", str(obj["dictionary"]))
-                    and not re.search(
-                        r"/Parent\s+\d+\s+\d+\s+R", str(obj["dictionary"])
-                    )
-                ),
-                None,
-            )
-            root_pages_object_id = int(root_pages["object_id"]) if root_pages else None
-
-        if root_pages_object_id is None:
-            return []
-
-        ordered = []
-        visited = set()
-
-        def walk(object_id: int):
-            if object_id in visited:
-                return
-            visited.add(object_id)
-
-            obj = objects.get(object_id)
-            if not obj:
-                return
-
-            dictionary = str(obj["dictionary"])
-            if re.search(r"/Type\s*/Page\b", dictionary) and not re.search(
-                r"/Type\s*/Pages\b", dictionary
-            ):
-                ordered.append(object_id)
-                return
-
-            kids_match = re.search(r"/Kids\s*\[([\s\S]*?)]", dictionary)
-            if not kids_match:
-                return
-            for child_ref in cls._extract_referenced_object_ids(kids_match.group(1)):
-                walk(child_ref)
-
-        walk(root_pages_object_id)
-        return ordered
-
-    def _extract_page_content_object_ids(
-        self, objects: Dict[int, Dict[str, object]], page: int
-    ) -> List[int]:
-        ordered_page_object_ids = self._extract_page_object_ids_in_order(objects)
-        fallback_page_object_ids = [
-            int(obj["object_id"])
-            for obj in sorted(objects.values(), key=lambda item: int(item["object_id"]))
-            if re.search(r"/Type\s*/Page\b", str(obj["dictionary"]))
-            and not re.search(r"/Type\s*/Pages\b", str(obj["dictionary"]))
-        ]
-        page_object_ids = ordered_page_object_ids or fallback_page_object_ids
-        stream_object_ids = [
-            int(obj["object_id"])
-            for obj in objects.values()
-            if obj.get("stream") is not None
-        ]
-
-        if not page_object_ids or page < 1 or page > len(page_object_ids):
-            return stream_object_ids
-
-        page_object = objects.get(page_object_ids[page - 1])
-        if not page_object:
-            return stream_object_ids
-
-        contents_match = re.search(
-            r"/Contents\s+(\[[\s\S]*?]|\d+\s+\d+\s+R)", str(page_object["dictionary"])
-        )
-        if not contents_match:
-            return stream_object_ids
-
-        referenced = self._extract_referenced_object_ids(contents_match.group(1))
-        return referenced or stream_object_ids
-
     def _extract_page_draw_events(
         self, page: int
     ) -> Dict[str, List[Dict[str, object]]]:
         if page in self._draw_events_cache:
             return self._draw_events_cache[page]
 
-        with open(self._saved_pdf_path, "rb") as fh:
-            pdf_bytes = fh.read()
-
-        objects = self._parse_pdf_objects(pdf_bytes)
-        content_object_ids = self._extract_page_content_object_ids(objects, page)
+        reader = PdfReader(self._saved_pdf_path)
+        if not 1 <= page <= len(reader.pages):
+            raise ValueError(f"Page {page} is outside the saved PDF page range")
+        contents = reader.pages[page - 1].get_contents()
+        operations = (
+            ContentStream(contents, reader).operations if contents is not None else []
+        )
         path_events: List[Dict[str, object]] = []
         image_events: List[Dict[str, object]] = []
         text_events: List[Dict[str, object]] = []
@@ -626,203 +299,170 @@ class PDFAssertions(object):
             text_line_matrix = self._matrix_multiply(translation, text_line_matrix)
             text_matrix = text_line_matrix
 
-        for content_object_id in content_object_ids:
-            obj = objects.get(content_object_id)
-            if not obj or obj.get("stream") is None:
+        def operand_tokens(value):
+            if isinstance(value, ArrayObject):
+                return [token for item in value for token in operand_tokens(item)]
+            buffer = BytesIO()
+            value.write_to_stream(buffer)
+            return [buffer.getvalue().decode("latin1")]
+
+        for values, operator in operations:
+            token = operator.decode("ascii")
+            if token == "INLINE IMAGE":
+                raise ValueError("Inline images are not supported by PDFAssertions")
+            operands = [part for value in values for part in operand_tokens(value)]
+
+            if token == "q":
+                state_stack.append(
+                    {
+                        "has_clip": has_clip,
+                        "pending_clip": pending_clip,
+                        "ctm": ctm,
+                        "in_text": in_text,
+                        "text_matrix": text_matrix,
+                        "text_line_matrix": text_line_matrix,
+                        "text_leading": text_leading,
+                        "font_size": font_size,
+                    }
+                )
+                operands = []
                 continue
 
-            decoded = self._decode_stream_content(str(obj["dictionary"]), obj["stream"])
-            if not decoded:
+            if token == "Q":
+                previous = state_stack.pop() if state_stack else None
+                if previous:
+                    has_clip = previous["has_clip"]
+                    pending_clip = previous["pending_clip"]
+                    ctm = previous["ctm"]
+                    in_text = previous["in_text"]
+                    text_matrix = previous["text_matrix"]
+                    text_line_matrix = previous["text_line_matrix"]
+                    text_leading = previous["text_leading"]
+                    font_size = previous["font_size"]
+                current_path_points = []
+                operands = []
                 continue
 
-            tokens = self._tokenize_content_stream(decoded)
-            operands: List[str] = []
+            if token == "cm":
+                values = self._parse_number_operands(operands, 6)
+                if values:
+                    ctm = self._matrix_multiply(tuple(values), ctm)
+                operands = []
+                continue
 
-            for token in tokens:
-                is_operator = bool(re.match(r"^[A-Za-z*'\"]+$", token))
-                if not is_operator:
-                    operands.append(token)
-                    continue
+            if token in {"W", "W*"}:
+                pending_clip = True
+                operands = []
+                continue
 
-                if token == "q":
-                    state_stack.append(
-                        {
-                            "has_clip": has_clip,
-                            "pending_clip": pending_clip,
-                            "ctm": ctm,
-                            "in_text": in_text,
-                            "text_matrix": text_matrix,
-                            "text_line_matrix": text_line_matrix,
-                            "text_leading": text_leading,
-                            "font_size": font_size,
-                        }
+            if token == "n":
+                if pending_clip:
+                    has_clip = True
+                    pending_clip = False
+                current_path_points = []
+                operands = []
+                continue
+
+            if token == "BT":
+                in_text = True
+                text_matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                text_line_matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                operands = []
+                continue
+
+            if token == "ET":
+                in_text = False
+                operands = []
+                continue
+
+            if token == "Tf":
+                values = self._parse_number_operands(operands, 1)
+                if values:
+                    font_size = abs(values[0])
+                operands = []
+                continue
+
+            if token == "Tm":
+                values = self._parse_number_operands(operands, 6)
+                if values:
+                    text_matrix = tuple(values)
+                    text_line_matrix = text_matrix
+                operands = []
+                continue
+
+            if token in {"Td", "TD"}:
+                values = self._parse_number_operands(operands, 2)
+                if values:
+                    translation = (1.0, 0.0, 0.0, 1.0, values[0], values[1])
+                    text_line_matrix = self._matrix_multiply(
+                        translation, text_line_matrix
                     )
-                    operands = []
-                    continue
+                    text_matrix = text_line_matrix
+                    if token == "TD":
+                        text_leading = -values[1]
+                operands = []
+                continue
 
-                if token == "Q":
-                    previous = state_stack.pop() if state_stack else None
-                    if previous:
-                        has_clip = previous["has_clip"]
-                        pending_clip = previous["pending_clip"]
-                        ctm = previous["ctm"]
-                        in_text = previous["in_text"]
-                        text_matrix = previous["text_matrix"]
-                        text_line_matrix = previous["text_line_matrix"]
-                        text_leading = previous["text_leading"]
-                        font_size = previous["font_size"]
-                    current_path_points = []
-                    operands = []
-                    continue
+            if token == "T*":
+                move_text_to_next_line()
+                operands = []
+                continue
 
-                if token == "cm":
-                    values = self._parse_number_operands(operands, 6)
-                    if values:
-                        ctm = self._matrix_multiply(tuple(values), ctm)
-                    operands = []
-                    continue
+            if in_text and token in {"Tj", "TJ", "'", '"'}:
+                if token in {"'", '"'}:
+                    move_text_to_next_line()
 
-                if token in {"W", "W*"}:
-                    pending_clip = True
-                    operands = []
-                    continue
+                drawn_text = self._extract_text_from_operands(operands, token)
+                text_x, text_y = self._apply_matrix(ctm, text_matrix[4], text_matrix[5])
+                padding = max(4.0, font_size * 0.5)
+                text_events.append(
+                    {
+                        "bbox": (
+                            text_x - padding,
+                            text_y - padding,
+                            text_x + padding,
+                            text_y + padding,
+                        ),
+                        "clipped": has_clip or pending_clip,
+                        "paint_op": token,
+                        "text": drawn_text,
+                    }
+                )
+                operands = []
+                continue
 
-                if token == "n":
-                    if pending_clip:
-                        has_clip = True
-                        pending_clip = False
-                    current_path_points = []
-                    operands = []
-                    continue
-
-                if token == "BT":
-                    in_text = True
-                    text_matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-                    text_line_matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-                    operands = []
-                    continue
-
-                if token == "ET":
-                    in_text = False
-                    operands = []
-                    continue
-
-                if token == "Tf":
-                    values = self._parse_number_operands(operands, 1)
-                    if values:
-                        font_size = abs(values[0])
-                    operands = []
-                    continue
-
-                if token == "Tm":
-                    values = self._parse_number_operands(operands, 6)
-                    if values:
-                        text_matrix = tuple(values)
-                        text_line_matrix = text_matrix
-                    operands = []
-                    continue
-
-                if token in {"Td", "TD"}:
+            if token in path_ops:
+                if token in {"m", "l"}:
                     values = self._parse_number_operands(operands, 2)
                     if values:
-                        translation = (1.0, 0.0, 0.0, 1.0, values[0], values[1])
-                        text_line_matrix = self._matrix_multiply(
-                            translation, text_line_matrix
-                        )
-                        text_matrix = text_line_matrix
-                        if token == "TD":
-                            text_leading = -values[1]
-                    operands = []
-                    continue
+                        add_path_point(values[0], values[1])
+                elif token == "c":
+                    values = self._parse_number_operands(operands, 6)
+                    if values:
+                        add_path_point(values[0], values[1])
+                        add_path_point(values[2], values[3])
+                        add_path_point(values[4], values[5])
+                elif token in {"v", "y"}:
+                    values = self._parse_number_operands(operands, 4)
+                    if values:
+                        add_path_point(values[0], values[1])
+                        add_path_point(values[2], values[3])
+                elif token == "re":
+                    values = self._parse_number_operands(operands, 4)
+                    if values:
+                        x, y, width, height = values
+                        add_path_point(x, y)
+                        add_path_point(x + width, y)
+                        add_path_point(x + width, y + height)
+                        add_path_point(x, y + height)
+                operands = []
+                continue
 
-                if token == "T*":
-                    move_text_to_next_line()
-                    operands = []
-                    continue
-
-                if in_text and token in {"Tj", "TJ", "'", '"'}:
-                    if token in {"'", '"'}:
-                        move_text_to_next_line()
-
-                    drawn_text = self._extract_text_from_operands(operands, token)
-                    text_x, text_y = self._apply_matrix(
-                        ctm, text_matrix[4], text_matrix[5]
-                    )
-                    padding = max(4.0, font_size * 0.5)
-                    text_events.append(
-                        {
-                            "bbox": (
-                                text_x - padding,
-                                text_y - padding,
-                                text_x + padding,
-                                text_y + padding,
-                            ),
-                            "clipped": has_clip or pending_clip,
-                            "paint_op": token,
-                            "text": drawn_text,
-                        }
-                    )
-                    operands = []
-                    continue
-
-                if token in path_ops:
-                    if token in {"m", "l"}:
-                        values = self._parse_number_operands(operands, 2)
-                        if values:
-                            add_path_point(values[0], values[1])
-                    elif token == "c":
-                        values = self._parse_number_operands(operands, 6)
-                        if values:
-                            add_path_point(values[0], values[1])
-                            add_path_point(values[2], values[3])
-                            add_path_point(values[4], values[5])
-                    elif token in {"v", "y"}:
-                        values = self._parse_number_operands(operands, 4)
-                        if values:
-                            add_path_point(values[0], values[1])
-                            add_path_point(values[2], values[3])
-                    elif token == "re":
-                        values = self._parse_number_operands(operands, 4)
-                        if values:
-                            x, y, width, height = values
-                            add_path_point(x, y)
-                            add_path_point(x + width, y)
-                            add_path_point(x + width, y + height)
-                            add_path_point(x, y + height)
-                    operands = []
-                    continue
-
-                if token in paint_ops:
-                    if current_path_points:
-                        xs = [point[0] for point in current_path_points]
-                        ys = [point[1] for point in current_path_points]
-                        path_events.append(
-                            {
-                                "bbox": (
-                                    min(xs),
-                                    min(ys),
-                                    max(xs),
-                                    max(ys),
-                                ),
-                                "clipped": has_clip or pending_clip,
-                                "paint_op": token,
-                            }
-                        )
-                    if pending_clip:
-                        has_clip = True
-                        pending_clip = False
-                    current_path_points = []
-                    operands = []
-                    continue
-
-                if token == "Do":
-                    p0 = self._apply_matrix(ctm, 0.0, 0.0)
-                    p1 = self._apply_matrix(ctm, 1.0, 0.0)
-                    p2 = self._apply_matrix(ctm, 0.0, 1.0)
-                    p3 = self._apply_matrix(ctm, 1.0, 1.0)
-                    xs = [p0[0], p1[0], p2[0], p3[0]]
-                    ys = [p0[1], p1[1], p2[1], p3[1]]
-                    image_events.append(
+            if token in paint_ops:
+                if current_path_points:
+                    xs = [point[0] for point in current_path_points]
+                    ys = [point[1] for point in current_path_points]
+                    path_events.append(
                         {
                             "bbox": (
                                 min(xs),
@@ -831,13 +471,39 @@ class PDFAssertions(object):
                                 max(ys),
                             ),
                             "clipped": has_clip or pending_clip,
-                            "name": operands[-1] if operands else None,
+                            "paint_op": token,
                         }
                     )
-                    operands = []
-                    continue
-
+                if pending_clip:
+                    has_clip = True
+                    pending_clip = False
+                current_path_points = []
                 operands = []
+                continue
+
+            if token == "Do":
+                p0 = self._apply_matrix(ctm, 0.0, 0.0)
+                p1 = self._apply_matrix(ctm, 1.0, 0.0)
+                p2 = self._apply_matrix(ctm, 0.0, 1.0)
+                p3 = self._apply_matrix(ctm, 1.0, 1.0)
+                xs = [p0[0], p1[0], p2[0], p3[0]]
+                ys = [p0[1], p1[1], p2[1], p3[1]]
+                image_events.append(
+                    {
+                        "bbox": (
+                            min(xs),
+                            min(ys),
+                            max(xs),
+                            max(ys),
+                        ),
+                        "clipped": has_clip or pending_clip,
+                        "name": operands[-1] if operands else None,
+                    }
+                )
+                operands = []
+                continue
+
+            operands = []
 
         events = {"paths": path_events, "images": image_events, "texts": text_events}
         self._draw_events_cache[page] = events

@@ -374,14 +374,10 @@ SOURCE_LINE = "This line will be replaced."
 
 
 def _line_extent(pdf: PDFDancer, text: str, page: int = 1) -> tuple[float, float]:
-    """Return the left and right edge of the one line with exactly this text."""
-    units = [
-        unit
-        for unit in pdf.page(page).analyze_reading_units().units
-        if unit.text.strip() == text
-    ]
-    assert len(units) == 1, f"Expected one line {text!r}, found {len(units)}"
-    bounds = units[0].provenance.bounds
+    """Return the left and right edge of the one text line with exactly this text."""
+    lines = [line for line in pdf.page(page).select_text_lines() if line.text == text]
+    assert len(lines) == 1, f"Expected one line {text!r}, found {len(lines)}"
+    bounds = lines[0].position.bounding_rect
     return bounds.x, bounds.x + bounds.width
 
 
